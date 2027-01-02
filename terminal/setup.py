@@ -6073,12 +6073,12 @@ GFX1150_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1150", "1") != "0"
 # No tuning on it yet: no arch defaults, no hipBLASLt table, no ready-made package (unvalidated, docs/AMD_HIP.md).
 # (STRATA_EXPERIMENTAL_GFX1152=0 disables.)
 GFX1152_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1152", "1") != "0"
-# The Instinct MI50 / MI60 / Radeon VII (gfx906) also runs, from a source build on a system ROCm 6.x (the last line
-# with gfx906 libraries; AMD's wheels hold 7.x families only): setup lists the card but does not drive that build
-# (docs/AMD_HIP.md, the gfx906 section).
+# The Instinct MI50 / MI60 / Radeon VII (gfx906) has no TheRock wheels: use a system ROCm with gfx906-enabled
+# hipBLAS/rocBLAS and build the wave64 compat engine separately (docs/gfx906.md).
 AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx906") \
             + (("gfx1103",) if GFX1103_OPT_IN else ()) + (("gfx1150",) if GFX1150_OPT_IN else ()) \
             + (("gfx1152",) if GFX1152_OPT_IN else ())
+AMD_WAVE64 = ("gfx906",)
 # The exact (bit-identical) speed switches the engine turns on by default on gfx1151 (src/core/arch_defaults.cpp), less
 # STRATA_HCD_EXACT: that one copies the gfx1151 hipBLASLt table's solutions 1176 / 1177, and the gfx1103 table
 # (tools/hip/gfx1103-hipblaslt-100401.txt) picks others, so it would only report that it cannot run.  A gfx1103 install
@@ -6127,7 +6127,7 @@ AMD_CARDS = ("the RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX
              "(gfx1032), all unvalidated, and the Ryzen AI Max \"Strix Halo\" APU (Radeon 8060S / 8050S / 8040S, "
              "gfx1151: experimental, docs/STRIX_HALO.md), and the Ryzen AI 300 \"Krackan Point\" APU (Radeon 860M / 840M, "
              "gfx1152: its matrix-core kernels are the gfx1151 ones, unvalidated on one, docs/AMD_HIP.md), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
-             "source build on a system ROCm 6.x, setup does not drive it, docs/AMD_HIP.md)")
+             "system ROCm build, docs/gfx906.md)")
 
 
 def rocm_index(arch):
@@ -7435,13 +7435,20 @@ def rocm_prefixes(named: Path) -> list[Path]:
 def rocm_clang(root: Path) -> Path:
     """#6071: ROCm's HIP compiler.  ROCm 7 and TheRock's wheels have <root>/llvm/bin/clang++; rocm-core 10.1 (Arch
     Linux) has only <root>/lib/llvm/bin/clang++; Fedora's packages keep it in <root>/lib64/rocm/llvm/bin (#6376).
-    The first that exists; when none does, the old place (callers name it).  Windows names it clang++.exe (a system
-    ROCm 7 keeps it in <root>/bin), so both spellings are tried."""
+    The first that exists, then the path from hipconfig (Gentoo); when none does, the old place (callers name it).
+    Windows names it clang++.exe (a system ROCm 7 keeps it in <root>/bin), so both spellings are tried."""
     for d in (root / "llvm" / "bin", root / "lib" / "llvm" / "bin", root / "lib64" / "llvm" / "bin",
               root / "lib64" / "rocm" / "llvm" / "bin", root / "bin"):
         for name in ("clang++", "clang++.exe"):
             if (d / name).exists():
                 return d / name
+    hipconfig = root / "bin" / ("hipconfig.exe" if WIN else "hipconfig")
+    if hipconfig.exists():
+        d = out([str(hipconfig), "--hipclangpath"]).strip()
+        if d:
+            for name in ("clang++", "clang++.exe"):
+                if (Path(d) / name).exists():
+                    return Path(d) / name
     return root / "llvm" / "bin" / ("clang++.exe" if WIN else "clang++")
 
 
@@ -7481,10 +7488,11 @@ def rocm_root(archs):
                  ".venv instead (or install them, e.g. AMD's amdrocm-core-dev package for your ROCm and card)")
         break                                          # a ROCm that is there but unusable: the wheels path follows
     missing_wheels = [a for a in archs if a not in ROCM_INDEXES]
-    if missing_wheels:                                 # gfx906: no TheRock wheels (7.x families only)
-        fail(f"no ready-made ROCm wheels for {', '.join(missing_wheels)}: this card runs from a source build, "
-             "which setup does not drive",
-             "build the engine per docs/AMD_HIP.md (the gfx906 section) against a system ROCm 6.x")
+    if missing_wheels:                                 # gfx906: AMD's wheels have no libraries for it
+        fail(f"no ready-made ROCm wheels for {', '.join(missing_wheels)}: gfx906 needs a system ROCm with "
+             "HIP development files and hipBLAS/rocBLAS kernels built for gfx906",
+             "Gentoo: set AMDGPU_TARGETS=\"gfx906\" and emerge dev-util/hip sci-libs/hipBLAS sci-libs/rocBLAS; "
+             "then run setup again (docs/gfx906.md)")
     indexes = list(dict.fromkeys(rocm_index(a) for a in archs))
     if len(indexes) > 1:                               # TheRock's wheels hold one GPU family's libraries
         fail(f"cards of two GPU families ({', '.join(archs)}) need a system ROCm 7 (in /opt/rocm): AMD's Python "
@@ -7573,10 +7581,16 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     src, vsrc = source_hash(ENGINE_SOURCES), source_hash(VISION_SOURCES)
     archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    wave64 = bool(set(archs) & set(AMD_WAVE64))
+    if wave64 and len(archs) > 1:
+        fail(f"a gfx906 card and a card from another GPU family ({', '.join(archs)}) cannot share one engine",
+             "use the gfx906 card(s) alone, or select the other card with --gpu N / --gpus")
+    if wave64 and WIN:
+        fail("the gfx906 engine is supported on Linux only", "use a Linux system with ROCm built for gfx906")
     has_archs = set(archs) <= set(arch_names(meta.get("archs")))
     floor = cpu_floor(cpu_info()[1])                     # "" on an AVX2 CPU: the normal engine
     engine_ok = meta.get("backend") == "hip" and (eng / EXE).exists() and meta.get("src") == src and has_archs and \
-        (meta.get("isa_floor") or "") == floor and not stale_binary(eng / EXE)
+        (meta.get("isa_floor") or "") == floor and bool(meta.get("gfx906")) == wave64 and not stale_binary(eng / EXE)
     vision_ok = vision == "none" or ((eng / VEXE).exists() and meta.get("vision_src") == vsrc and
                                      (vision != "gpu" or ((eng / HVEXE).exists() and set(archs) <= set(arch_names(meta.get("vision_archs"))))))
     if engine_ok and vision_ok:
@@ -7598,33 +7612,39 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
              "Ubuntu/Debian: sudo apt install build-essential git   Fedora: sudo dnf install gcc-c++ git")
     root, dirs = rocm_root(archs)
     libs = [str(Path(d).parent) for d in dirs[1:]]
+    clang = rocm_clang(root)
     bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()),
                    root / "amdgcn" / "bitcode")
+    if wave64 and (root / "lib" / "amdgcn" / "bitcode").is_dir():
+        bitcode = root / "lib" / "amdgcn" / "bitcode"
     os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
                        "HIP_PATH": str(root)})
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
-    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(clang.parent), os.environ.get("PATH", "")])
     say("  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
         if meta.get("backend") == "hip" and (eng / EXE).exists() and has_archs
         else f"  Compiling the Strata engine for your AMD GPU{'s' if len(archs) > 1 else ''} ({', '.join(archs)}; "
              "10-20 minutes, once) ...")
     # Ubuntu's libamdhip64-dev puts other HIP headers in /usr/include, which clang searches before the ones of a
     # --rocm-path: name the chosen root's include folder first, so the headers match the compiler that is used.
-    cmake_build(engine_src(), ROOT / "build-hip", "strata",
-                ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
-                 "-DSTRATA_Q6K_EXPERTS=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+    bdir = ROOT / ("build-906" if wave64 else "build-hip")
+    backend_defs = (["-DSTRATA_HIP_GFX906=ON", f"-DCMAKE_C_COMPILER={clang.with_name('clang')}",
+                     f"-DCMAKE_CXX_COMPILER={clang}"] if wave64 else
+                    ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_Q6K_EXPERTS=ON"])
+    cmake_build(engine_src(), bdir, "strata",
+                [*backend_defs, "-DSTRATA_BUILD_TESTS=OFF", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                 f"-DCMAKE_HIP_COMPILER={clang}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                  f"-DCMAKE_HIP_FLAGS=-isystem {root}/include --rocm-path={root} --rocm-device-lib-path={bitcode}",
                  *hip_host_compiler_defs(root),
-                 *isa_floor_defs(floor, ROOT / "build-hip", meta)], vcvars, "build-hip.bat" if WIN else "")
-    if stale_binary(ROOT / "build-hip" / EXE):            # #2054: no stamp for a binary of another version
+                 *isa_floor_defs(floor, bdir, meta)], vcvars, "build-hip.bat" if WIN else "")
+    if stale_binary(bdir / EXE):                        # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
-             f"{binary_engine_version(ROOT / 'build-hip' / EXE)}, this source is {source_version()}): "
-             "the installed engine is left as it was", "delete the folder build-hip and run this again")
-    shutil.copy2(ROOT / "build-hip" / EXE, eng / EXE)
+             f"{binary_engine_version(bdir / EXE)}, this source is {source_version()}): "
+             "the installed engine is left as it was", f"delete the folder {bdir.name} and run this again")
+    shutil.copy2(bdir / EXE, eng / EXE)
     meta = {"source": "local-hip", "backend": "hip", "version": source_version(), "archs": archs, "vision": "none",
-            "lib_dirs": dirs, "src": src, **({"isa_floor": floor} if floor else {})}
+            "lib_dirs": dirs, "src": src, "gfx906": wave64, **({"isa_floor": floor} if floor else {})}
     if vision != "none":
         return build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
     stamp.write_text(json.dumps(meta, indent=1))

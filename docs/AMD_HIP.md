@@ -38,7 +38,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
 | Radeon 860M / 840M (Ryzen AI 300, Krackan Point) | gfx1152 | Setup builds the engine for it; the matrix-core kernels are the gfx1151 ones (checked on a Radeon 840M, [report](#community-and-older-card-notes)). No model run reported yet |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
-| Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
+| Instinct MI50 / MI60, Radeon VII | gfx906 | Setup with a system ROCm; [Gentoo guide](gfx906.md) |
 
 Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are the integrated Radeons of the Ryzen AI 300
 line; setup compiles the engine for both (`STRATA_EXPERIMENTAL_GFX1150=0` / `STRATA_EXPERIMENTAL_GFX1152=0` turn one
@@ -747,17 +747,22 @@ softmax, but its weights are within fp32 rounding of it, so greedy text can dive
 
 gfx906 is wave64 and has no WMMA and no packed byte arithmetic, so the wave32 backend refuses it. A separate opt-in build
 compiles the CUDA sources as HIP through a small compat layer (`include/strata/platform/hip_compat/`), with a CUDA warp mapped
-to a logical half of the 64-lane wavefront. Setup does not build it: build by hand and run `terminal/serve/server.py` with a config as
-on any other card.
+to a logical half of the 64-lane wavefront. Setup detects gfx906 on Linux and builds this wave64 engine separately in
+`build-906/`; use a system ROCm with gfx906-enabled hipBLAS/rocBLAS. AMD's Python wheels do not contain gfx906 libraries.
+For Gentoo's Portage target, package list, and a manual build command, see [gfx906.md](gfx906.md).
 
 The gfx906 build is community-tested: the maintainers have no gfx906 card, and the engine here is checked to compile for
 gfx906 and nothing more. The attention switches `STRATA_GFX906_ATTN_QUERY_SWIZZLE=1` and `STRATA_GFX906_ATTN_REDUCE12=1` are
 off by default and compiled only into this build. A wave32 card seen by this build is refused at start. The Qwen3.6 family
 is not part of this build; `strata --families` lists what the binary runs. Please report how it runs on your card.
 
-**ROCm.** AMD's current ROCm releases no longer ship gfx906 libraries. The build used HIP 7.14 from the community image
+**ROCm.** AMD's current ROCm releases no longer ship gfx906 libraries. The original source build used HIP 7.14 from the community image
 [`mixa3607/rocm-gfx906:7.14-complete`](https://hub.docker.com/r/mixa3607/rocm-gfx906) (rocBLAS/hipBLAS with gfx906 kernels)
 on the kernel's amdgpu driver. hipBLASLt is not used.
+
+Gentoo's HIP, hipBLAS and rocBLAS 7.2.0 packages also built successfully with `AMDGPU_TARGETS="gfx906"` and LLVM 22.
+On a Radeon VII, `gr_parity` reported no failures and `mmvq_multi_parity` no bitwise differences; no model run has
+been reported on that card yet.
 
 ```sh
 # inside the image, with this checkout at /src
@@ -819,8 +824,8 @@ In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights"
 | `--pipeline-windows 2` | 66.9 tok/s (+36%) | 353 tok/s |
 | plus `--trim-stage-weights` | +2% | 371 tok/s |
 
-Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
-a single-card run. Other measurements are under [History](#history--older-measurements).
+Not done on gfx906: Windows, images (`--vision`), MI60, a model run on Radeon VII (same ISA, parity tested only), and
+a single-card performance run. Other measurements are under [History](#history--older-measurements).
 
 ## Tuning table
 

@@ -41,7 +41,7 @@ too and cannot hold any of the model.
 | RX 5700 XT (RDNA1) | gfx1010 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1010` on ROCm 7.14's `gfx101X-dgpu` wheels; needs `ROCR_VISIBLE_DEVICES=0` on a PC that also has an AMD iGPU |
 | RX 5700, 6 GB RX 5600 (RDNA1) | gfx1010 | as above; a 6 GB card leaves about 50 expert slots |
 | Radeon PRO V520 / Pro 5600M (RDNA1) | gfx1011 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1011`; builds with 0 errors, untested on hardware |
-| Instinct MI50 / MI60, Radeon VII | gfx906 (wave64) | built by hand: `-DSTRATA_HIP_GFX906=ON` |
+| Instinct MI50 / MI60, Radeon VII | gfx906 (wave64) | setup with system ROCm; [Gentoo guide](gfx906.md) |
 
 ### Maxwell (sm_52)
 
@@ -297,11 +297,12 @@ existing code ([gemm.cu](../engine/src/prefill/gemm.cu), [qsa_select.cu](../engi
 
 ## AMD: building gfx906 and gfx1012
 
-Setup does not build these. Build by hand and run `terminal/serve/server.py` with a config, as on any other card.
+Setup builds gfx906 when a system ROCm with gfx906 libraries is installed; see the [Gentoo guide](gfx906.md). Build
+gfx1012 by hand and run `terminal/serve/server.py` with a config, as on any other card.
 
 - **gfx906** (MI50 / MI60 / Radeon VII, wave64): a separate opt-in build, `-DSTRATA_HIP_GFX906=ON
-  -DCMAKE_HIP_ARCHITECTURES=gfx906` (not `STRATA_ENABLE_HIP`). Current ROCm no longer ships gfx906 libraries; the reporter used a
-  community ROCm 7.14 image. Recipe, kernels and measurements:
+  -DCMAKE_HIP_ARCHITECTURES=gfx906` (not `STRATA_ENABLE_HIP`). Current ROCm wheels no longer ship gfx906 libraries;
+  setup needs a system ROCm built for the card. Kernels and measurements:
   [AMD_HIP.md](AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source).
 - **gfx1012** (RX 5500 XT): the wave32 backend, `-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1012`. HIP 5.7 (Ubuntu's
   packages) works: older hipBLAS is used through rocBLAS, legacy HIP names and the missing `__syncwarp` are version-gated, and

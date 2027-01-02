@@ -52,17 +52,19 @@ class KfdDetection(unittest.TestCase):
             (110002, 64, 131, None, 8 << 30),                     # gfx1102: supported, unvalidated (#938)
             (100306, 4, 132, None, 512 << 20),                    # an integrated gfx1036: listed, not supported
             (110000, 192, 133, "Radeon RX 7900 XTX", 24 << 30),
+            (90006, 240, 134, None, 16 << 30),                    # Radeon VII (gfx906)
         ])
         g = setup.amd_gpus(str(self.root))
-        self.assertEqual([x["arch"] for x in g], ["gfx1101", "gfx1200", "gfx1201", "gfx1102", "gfx1036", "gfx1100"])
-        self.assertEqual([x["index"] for x in g], [0, 1, 2, 3, 4, 5])          # HIP numbers: GPU nodes only
+        self.assertEqual([x["arch"] for x in g], ["gfx1101", "gfx1200", "gfx1201", "gfx1102", "gfx1036", "gfx1100", "gfx906"])
+        self.assertEqual([x["index"] for x in g], [0, 1, 2, 3, 4, 5, 6])       # HIP numbers: GPU nodes only
         self.assertEqual(g[0]["name"], setup.AMD_NAMES["gfx1101"])
         self.assertEqual(g[1]["name"], setup.AMD_NAMES["gfx1200"])
         self.assertEqual(g[2]["name"], "AMD Radeon AI PRO R9700")
         self.assertEqual(g[3]["name"], setup.AMD_NAMES["gfx1102"])
+        self.assertEqual(g[6]["name"], setup.AMD_NAMES["gfx906"])
         self.assertAlmostEqual(g[2]["vram_gb"], 32.0)
         ok = [x["arch"] for x in g if setup.amd_problem(x) is None]
-        self.assertEqual(ok, ["gfx1101", "gfx1200", "gfx1201", "gfx1102", "gfx1100"])
+        self.assertEqual(ok, ["gfx1101", "gfx1200", "gfx1201", "gfx1102", "gfx1100", "gfx906"])
         self.assertIn("gfx1036", setup.amd_problem(g[4]))
 
     def test_no_kfd(self):
@@ -100,13 +102,13 @@ class KfdDetection(unittest.TestCase):
         self.assertEqual([x["index"] for x in g], [0, 1])
 
     def test_rocm_index_per_family(self):
-        # gfx906 (Instinct MI50 / MI60 / Radeon VII) is the one supported arch without wheels: it runs from a source
-        # build on a system ROCm 6.x, not driven by setup (docs/AMD_HIP.md, the gfx906 section)
+        # gfx906 (Instinct MI50 / MI60 / Radeon VII) has no TheRock wheels and needs the wave64 source build.
         for arch in setup.AMD_ARCHS:
             if arch == "gfx906":
                 continue
             self.assertIn(arch, setup.ROCM_INDEXES)
         self.assertNotIn("gfx906", setup.ROCM_INDEXES)
+        self.assertIn("gfx906", setup.AMD_WAVE64)
         self.assertIsNone(setup.amd_problem({"arch": "gfx906"}))
         self.assertTrue(setup.ROCM_INDEXES["gfx1101"].endswith("/gfx110X-dgpu/"))
         self.assertTrue(setup.ROCM_INDEXES["gfx1200"].endswith("/gfx120X-all/"))
@@ -897,6 +899,76 @@ class RocmSplitLayout(unittest.TestCase):
         (root_ / "lib64/rocm/llvm/bin").mkdir(parents=True)
         (root_ / "lib64/rocm/llvm/bin/clang++").write_text("")
         self.assertEqual(setup.rocm_clang(root_), root_ / "lib64/rocm/llvm/bin/clang++")
+
+    def test_gentoo_gfx906_uses_system_rocm_in_lib64(self):
+        """Gentoo's /usr ROCm can provide gfx906-enabled HIP/BLAS without TheRock wheels."""
+        base = Path(self._tmp.name) / "gentoo"
+        usr = self.prefix(base / "usr", libs=("lib64/libhipblas.so.3",), version=(7, 2))
+        with self.env(ROCM_PATH=str(usr)):
+            root, dirs = setup.rocm_root(["gfx906"])
+        self.assertEqual(root, usr)
+        self.assertEqual(dirs, [str(usr / "lib64")])
+
+    def test_gfx906_without_system_rocm_stops_with_install_guidance(self):
+        said = []
+        with self.env(ROCM_PATH=str(Path(self._tmp.name) / "missing")):
+            with mock.patch.object(setup, "say", side_effect=lambda msg="": said.append(msg)):
+                with self.assertRaises(SystemExit):
+                    setup.rocm_root(["gfx906"])
+        self.assertIn("needs a system ROCm", "\n".join(said))
+        self.assertIn("AMDGPU_TARGETS", "\n".join(said))
+
+    def test_gentoo_clang_from_hipconfig(self):
+        root = Path(self._tmp.name) / "gentoo-clang"
+        (root / "bin").mkdir(parents=True)
+        (root / "bin/hipconfig").write_text("")
+        clang = root / "lib/llvm/22/bin"
+        clang.mkdir(parents=True)
+        (clang / "clang++").write_text("")
+        with mock.patch.object(setup, "out", return_value=str(clang)):
+            self.assertEqual(setup.rocm_clang(root), clang / "clang++")
+
+    def test_gfx906_build_uses_wave64_backend_and_separate_build_dir(self):
+        calls = {}
+        saved = {k: getattr(setup, k) for k in ("ROOT", "rocm_root", "rocm_clang", "engine_src",
+                                                "cmake_build", "source_hash", "source_version", "stale_binary",
+                                                "ok", "shutil")}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            def fake_build(src, bdir, target, defs, vcvars, bat):
+                calls.update(src=src, bdir=bdir, target=target, defs=defs)
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / setup.EXE).write_text("engine")
+
+            class Sh:
+                which = staticmethod(lambda name: "/usr/bin/" + name)
+                copy2 = staticmethod(lambda src, dst: Path(dst).write_text(Path(src).read_text()))
+
+            setup.ROOT, setup.cmake_build, setup.ok, setup.shutil = root, fake_build, lambda *a: None, Sh
+            setup.source_hash, setup.source_version = (lambda *a: "hash"), (lambda: "0.1.101")
+            setup.stale_binary = lambda path: False
+            setup.rocm_root = lambda archs: (root, [str(root / "lib64")])
+            setup.rocm_clang = lambda _: root / "lib/llvm/22/bin/clang++"
+            setup.engine_src = lambda: root / "engine"
+            bitcode = root / "lib/amdgcn/bitcode"
+            bitcode.mkdir(parents=True)
+            try:
+                with mock.patch.dict(setup.os.environ, {}, clear=False):
+                    setup.build_engine_hip({"arch": "gfx906"}, root)
+                self.assertEqual(calls["bdir"], root / "build-906")
+                self.assertIn("-DSTRATA_HIP_GFX906=ON", calls["defs"])
+                self.assertIn(f"-DCMAKE_C_COMPILER={root / 'lib/llvm/22/bin/clang'}", calls["defs"])
+                self.assertIn(f"-DCMAKE_CXX_COMPILER={root / 'lib/llvm/22/bin/clang++'}", calls["defs"])
+                self.assertTrue(any(f"--rocm-device-lib-path={bitcode}" in d for d in calls["defs"]))
+                self.assertNotIn("-DSTRATA_ENABLE_HIP=ON", calls["defs"])
+                import json
+                self.assertTrue(json.loads((root / "engine/BUILD.json").read_text())["gfx906"])
+                with self.assertRaises(SystemExit):
+                    setup.build_engine_hip({"arch": "gfx906", "archs": ["gfx906", "gfx1100"]}, root)
+            finally:
+                for k, v in saved.items():
+                    setattr(setup, k, v)
 
 
 if __name__ == "__main__":
